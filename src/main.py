@@ -32,7 +32,12 @@ def get(url):
         url, headers={"User-Agent": UA, "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            raw, status = r.read(600_000), r.status
+            # Cap found too small by measurement, 7 Dec: page 3 of
+            # muenchen-transparent .../body/1/list/meeting (100 meetings with
+            # embedded agendaItem arrays) does not fit in 600,000 bytes, so the
+            # body failed to parse and the run reported a stop. Bounded at
+            # 4,000,000 bytes; the failure mode stays visible in the log.
+            raw, status = r.read(4_000_000), r.status
     except urllib.error.HTTPError as e:
         raw = e.read(4000) if e.fp else b""
         status = e.code
@@ -71,9 +76,33 @@ def collection(payload):
     first = items[0] if items and isinstance(items[0], dict) else None
     return {"count": len(items),
             "sample_id": first.get("id") if first else None,
+            "next": cursor_next(payload.get("links")),
+            "pagination": payload.get("pagination") if isinstance(
+                payload.get("pagination"), dict) else None,
             "paging": {k: payload[k] for k in
                        ("pagination", "page", "total", "totalElements",
                         "numberOfElements") if k in payload}}
+
+
+def cursor_next(links):
+    """The next-page URL the server publishes itself, if any.
+
+    Measured 7 Dec 2026 on muenchen-transparent.de .../body/1/list/meeting:
+    it ignores page, offset, limit and size alike (every variant returns the
+    identical first 100 ids) while advertising {"next": "...?id=1053324"} -
+    the last id of the current page. Following it yields the NEXT 100, with
+    distinct ids and a fresh next link, and the same payload says
+    totalPages: 5. An instrument that probes only query parameters therefore
+    calls this endpoint single-page and silently truncates every collection
+    above one page.
+    """
+    if not isinstance(links, dict):
+        return None
+    for key in ("next", "_next", "nextPage", "next_page"):
+        val = links.get(key)
+        if isinstance(val, str) and val.startswith("http"):
+            return val
+    return None
 
 
 def probe_paging(url):
@@ -89,6 +118,9 @@ def probe_paging(url):
         if c2 and c2["sample_id"] and c2["sample_id"] != c0["sample_id"]:
             return {"mode": "page", "size_param": None,
                     "page_size_observed": c0["count"]}
+        cur = probe_cursor(c0, url)
+        if cur:
+            return cur
         return {"mode": "single_page", "size_param": None,
                 "page_size_observed": c0["count"]}
     for size_param in ("size", "limit"):
@@ -104,13 +136,37 @@ def probe_paging(url):
         c3 = collection(p3) if st3 == 200 else None
         if c3 and c3["sample_id"] and c3["sample_id"] != c1["sample_id"]:
             return {"mode": "offset", "size_param": size_param}
+        st4, p4, _ = get(url)
+        cur = probe_cursor(collection(p4) if st4 == 200 else None, url)
+        if cur:
+            return cur
         return {"mode": "single_page", "size_param": size_param}
     return {"mode": "unreachable", "size_param": None}
+
+
+def probe_cursor(c, url):
+    """Prove the server's published next link actually moves, else refuse it.
+
+    The identity check matters: a "next" that returns the same first id is a
+    broken link, and fetching it forever would be worse than a short result.
+    """
+    nxt = c.get("next") if c else None
+    if not nxt:
+        return None
+    st, p2, _ = get(nxt)
+    c2 = collection(p2) if st == 200 else None
+    if c2 and c2["sample_id"] and c2["sample_id"] != c["sample_id"]:
+        return {"mode": "cursor", "size_param": None,
+                "cursor_source": "links.next",
+                "page_size_observed": c["count"],
+                "total_pages_published": (c.get("pagination") or {}).get("totalPages")}
+    return None
 
 
 def fetch(url, paging, page_size, max_items, log):
     """Page through one collection with the paging the server proved it has."""
     items, page, offset = [], 1, 0
+    cursor, first_seen = url, None
     while len(items) < max_items:
         if paging["mode"] == "page" and paging["size_param"]:
             q = "%s?%s=%d&page=%d" % (url, paging["size_param"], page_size, page)
@@ -118,6 +174,8 @@ def fetch(url, paging, page_size, max_items, log):
             q = "%s?page=%d" % (url, page)
         elif paging["mode"] == "offset":
             q = "%s?%s=%d&offset=%d" % (url, paging["size_param"], page_size, offset)
+        elif paging["mode"] == "cursor":
+            q = cursor
         else:
             q = "%s?%s=%d" % (url, paging["size_param"] or "limit",
                               min(page_size, max_items))
@@ -127,6 +185,21 @@ def fetch(url, paging, page_size, max_items, log):
             log.append("stop %s http=%s %s" % (url, st, note or oparl_type(payload)[:80]))
             break
         got = payload.get("data") if isinstance(payload.get("data"), list) else payload.get("items")
+        if paging["mode"] == "cursor":
+            nxt = col.get("next")
+            if col["sample_id"] and col["sample_id"] == first_seen:
+                log.append("cursor loop refused at %s" % q)
+                break
+            first_seen = first_seen or col["sample_id"]
+            items.extend(got)
+            if not nxt:
+                break
+            cursor = nxt
+            page += 1
+            if page > 200:
+                log.append("page cap reached at %s" % url)
+                break
+            continue
         items.extend(got)
         if col["count"] == 0 or col["count"] < page_size:
             break
@@ -221,12 +294,12 @@ def push_via_sdk(items):
     at env-var names; the first two platform runs produced an empty dataset,
     which is what a wrong guess looks like."""
     try:
-        from apify_client import ApifyClient
+        client = _sdk_client()
     except Exception as exc:
         return "sdk import FAILED %s: %s" % (type(exc).__name__, exc)
     try:
-        client = ApifyClient()
-        ds = os.environ.get("APIFY_DEFAULT_DATASET_ID")
+        ds = (os.environ.get("APIFY_DEFAULT_DATASET_ID")
+              or os.environ.get("ACTOR_DEFAULT_DATASET_ID"))
         if ds:
             client.dataset(ds).push_items(items)
             return "sdk dataset %s n=%d" % (ds, len(items))
@@ -242,13 +315,32 @@ def push_via_sdk(items):
         return "sdk push FAILED %s: %s" % (type(exc).__name__, exc)
 
 
+def _sdk_client():
+    """ApifyClient built WITH the run token.
+
+    Root cause of the defect logged 4 Dec and reproduced by me on 7 Dec
+    (run hnppc9Ia56u3vn47W, debug plumbing): "sdk input FAILED ApifyApiError:
+    Insufficient permissions for the key-value store". Read against
+    apify_client 1.12.2: ApifyClient.__init__(token=None) hands that token to
+    HTTPClient, and the package reads from the environment only
+    APIFY_WORKFLOW_KEY and APIFY_IS_AT_HOME - never APIFY_TOKEN. So
+    ApifyClient() with no argument is an UNAUTHENTICATED client, and the
+    platform answers a storage call with "Insufficient permissions", which
+    reads like a rights problem and is a missing-argument problem. The token
+    VALUE is never printed anywhere.
+    """
+    from apify_client import ApifyClient
+    token, _ = _env(_TOKEN_ENV)
+    return ApifyClient(token) if token else ApifyClient()
+
+
 def read_input_via_sdk():
     try:
-        from apify_client import ApifyClient
-        store = os.environ.get("APIFY_DEFAULT_KEY_VALUE_STORE_ID")
+        store = (os.environ.get("APIFY_DEFAULT_KEY_VALUE_STORE_ID")
+                 or os.environ.get("ACTOR_DEFAULT_KEY_VALUE_STORE_ID"))
         if not store:
             return None, "sdk: no store id in env"
-        rec = ApifyClient().key_value_store(store).get_record("INPUT")
+        rec = _sdk_client().key_value_store(store).get_record("INPUT")
         if isinstance(rec, dict) and rec:
             return rec, "sdk rest"
         return None, "sdk: INPUT record empty or missing"
