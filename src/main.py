@@ -560,7 +560,11 @@ def public_report(report):
 
 def main():
     inp, diag = read_input()
-    debug = bool(inp.get("debug"))
+    # An empty input must be diagnosable without the caller knowing about the
+    # debug flag: the only way to tell "no input reached the run" from "the
+    # input arrived and said nothing" is the plumbing, and without it the
+    # report is a dead end. Found the hard way on 7 Dec, two runs in a row.
+    debug = bool(inp.get("debug")) or not inp
     try:
         report, items, log = run(inp)
     except Exception:
