@@ -336,14 +336,28 @@ def _sdk_client():
 
 def read_input_via_sdk():
     try:
+        input_key = (os.environ.get("APIFY_INPUT_KEY")
+                     or os.environ.get("ACTOR_INPUT_KEY") or "INPUT")
         store = (os.environ.get("APIFY_DEFAULT_KEY_VALUE_STORE_ID")
                  or os.environ.get("ACTOR_DEFAULT_KEY_VALUE_STORE_ID"))
         if not store:
             return None, "sdk: no store id in env"
-        rec = _sdk_client().key_value_store(store).get_record("INPUT")
-        if isinstance(rec, dict) and rec:
-            return rec, "sdk rest"
-        return None, "sdk: INPUT record empty or missing"
+        rec = _sdk_client().key_value_store(store).get_record(input_key)
+        if not isinstance(rec, dict) or not rec:
+            return None, "sdk: %s record empty or missing" % input_key
+        # get_record does NOT return the record's content. Read from
+        # apify_client 1.12.2: it returns the envelope
+        # {"key": ..., "value": <the actual input>, "content_type": ...}.
+        # Passing that straight on is what produced "systemUrl is required" in
+        # runs zEXNhoXXew5OdjLFt and PmlcsfUF9TjahFcOu on 7 Dec even though the
+        # input had arrived: the token fix made the SDK path work, and then it
+        # worked one level too high. Unwrap, but only for a real envelope.
+        if "value" in rec and ("key" in rec or "content_type" in rec):
+            val = rec.get("value")
+            if isinstance(val, dict) and val:
+                return val, "sdk envelope unwrapped (%s)" % rec.get("content_type")
+            return None, "sdk: envelope value not a JSON object (%r)" % type(val).__name__
+        return rec, "sdk record used directly"
     except Exception as exc:
         return None, "sdk input FAILED %s: %s" % (type(exc).__name__, exc)
 
